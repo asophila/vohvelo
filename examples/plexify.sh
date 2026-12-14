@@ -1,0 +1,114 @@
+#!/bin/sh
+# plexify.sh ENTRADA SALIDA
+# Convierte un video a un MP4 que Plex reproduce directo (sin transcodificar) en
+# televisores Samsung/LG, Android TV y navegadores: H.264 8 bits SDR + AAC estéreo.
+# Solo usa sh, ffmpeg y ffprobe. Pensado para vohvelo:
+#   vohvelo.sh -f examples/plexify.sh -H user@host 'sh plexify.sh "$1" "$2"' peli.mkv '{stem}.mp4'
+# PLEXIFY_ENC=libx264|h264_nvenc|h264_qsv|h264_vaapi fuerza el codificador.
+set -eu
+in=$1 out=$2
+[ -f "$in" ] || { echo "plexify: no existe $in" >&2; exit 1; }
+log() { echo "plexify: $*" >&2; }
+
+# Un campo de un stream (por índice absoluto) o del formato.
+sget() { ffprobe -v error -select_streams "$1" -show_entries "stream=$2" -of default=nw=1:nk=1 "$in" | head -n 1; }
+fget() { ffprobe -v error -show_entries "format=$1" -of default=nw=1:nk=1 "$in" | head -n 1; }
+num() { case $1 in '' | *[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
+
+# --- Video: primer stream de video que no sea portada (attached_pic)
+vi=""
+for l in $(ffprobe -v error -select_streams v -show_entries stream=index:stream_disposition=attached_pic \
+  -of compact=p=0:nk=1 "$in" | tr '|' ','); do
+  case $l in *,0) vi=${l%%,*}; break ;; esac
+done
+[ -n "$vi" ] || { log "no hay stream de video"; exit 1; }
+vcodec=$(sget "$vi" codec_name) pix=$(sget "$vi" pix_fmt) trc=$(sget "$vi" color_transfer)
+w=$(num "$(sget "$vi" width)") h=$(num "$(sget "$vi" height)") vbr=$(num "$(sget "$vi" bit_rate)")
+fps=$(sget "$vi" avg_frame_rate)
+if [ "$vbr" = 0 ]; then # estimar: tamaño x 8 / duración - audio
+  size=$(num "$(fget size)") d=$(fget duration) d=$(num "${d%.*}") abr=0
+  for b in $(ffprobe -v error -select_streams a -show_entries stream=bit_rate -of default=nw=1:nk=1 "$in"); do
+    abr=$((abr + $(num "$b")))
+  done
+  [ "$d" -gt 0 ] && vbr=$((size * 8 / d - abr))
+fi
+hdr=no; case $trc in smpte2084 | arib-std-b67) hdr=yes ;; esac
+if [ "$h" -gt 720 ]; then cap=6000000 maxrate=5M bufsize=10M; else cap=3000000 maxrate=2500k bufsize=5M; fi
+copy=no
+if [ "$vcodec" = h264 ] && [ "$hdr" = no ] && [ "$vbr" -le "$cap" ] && [ "$w" -le 1920 ] && [ "$h" -le 1080 ]; then
+  case $pix in yuv420p | yuvj420p) copy=yes ;; esac
+fi
+
+gop=48 # ~2 s
+case $fps in */*) n=$(num "${fps%/*}") dd=$(num "${fps#*/}")
+  [ "$dd" -gt 0 ] && [ "$n" -gt 0 ] && gop=$(((2 * n + dd / 2) / dd)) ;; esac
+
+# --- Codificador. Cada variante: opciones de entrada | formato final del filtro | opciones de video
+encin() { case $1 in h264_vaapi) echo "-vaapi_device /dev/dri/renderD128" ;; esac; }
+encfmt() { case $1 in h264_vaapi) echo format=nv12,hwupload ;; h264_qsv*) echo format=nv12 ;; *) echo format=yuv420p ;; esac; }
+encopts() {
+  case $1 in
+    h264_nvenc) echo "-c:v:0 h264_nvenc -preset:v:0 p6 -rc:v:0 vbr -cq:v:0 21 -b:v:0 0 -spatial-aq:v:0 1
+      -temporal-aq:v:0 1 -rc-lookahead:v:0 20 -bf:v:0 3 -b_ref_mode:v:0 middle" ;;
+    h264_qsv) echo "-c:v:0 h264_qsv -preset:v:0 slower -global_quality:v:0 21 -look_ahead:v:0 1" ;;
+    h264_qsv_nola) echo "-c:v:0 h264_qsv -preset:v:0 slower -global_quality:v:0 21" ;; # iGPU sin lookahead
+    h264_vaapi) echo "-c:v:0 h264_vaapi -qp:v:0 21" ;;
+    *) echo "-c:v:0 libx264 -preset:v:0 medium -crf:v:0 21" ;;
+  esac
+  echo "-profile:v:0 high -level:v:0 4.1 -maxrate:v:0 $maxrate -bufsize:v:0 $bufsize -g:v:0 $gop"
+}
+# El primero que funcione de verdad: 1 s de testsrc con exactamente las mismas opciones.
+pick() {
+  [ -n "${PLEXIFY_ENC:-}" ] && { echo "$PLEXIFY_ENC"; return; }
+  for e in h264_nvenc h264_qsv h264_qsv_nola h264_vaapi; do
+    # shellcheck disable=SC2046
+    ffmpeg -nostdin -v error $(encin $e) -f lavfi -i testsrc=d=1:s=640x360 -vf "$(encfmt $e)" \
+      $(encopts $e) -f null - >/dev/null 2>&1 && { echo $e; return; }
+  done
+  echo libx264
+}
+
+set -- -nostdin -v error -stats -y
+if [ "$copy" = yes ]; then
+  log "video: copia ($vcodec ${h}p, $((vbr / 1000)) kb/s)"
+  set -- "$@" -i "$in" -map "0:$vi" -c:v:0 copy
+else
+  enc=$(pick)
+  log "video: recodifica $vcodec ${pix} ${h}p hdr=$hdr con $enc"
+  vf="scale='min(1920,iw)':-2"
+  if [ "$hdr" = yes ]; then
+    if ffmpeg -hide_banner -filters 2>/dev/null | grep -q ' zscale '; then
+      vf="zscale=t=linear:npl=100,format=gbrpf32le,tonemap=hable:desat=0,zscale=p=bt709:t=bt709:m=bt709:r=tv,format=yuv420p,$vf"
+    elif ffmpeg -hide_banner -filters 2>/dev/null | grep -q ' libplacebo '; then
+      vf="libplacebo=tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p,$vf"
+    else
+      log "AVISO: sin zscale ni libplacebo; el HDR no se convierte a SDR"
+    fi
+  fi
+  # shellcheck disable=SC2046
+  set -- "$@" $(encin "$enc") -i "$in" -map "0:$vi" -filter:v:0 "$vf,$(encfmt "$enc")" $(encopts "$enc") \
+    -color_primaries:v:0 bt709 -color_trc:v:0 bt709 -colorspace:v:0 bt709
+fi
+
+# --- Audio: pista 1 = AAC 2.0 por defecto; pista 2 = original si es multicanal o no AAC
+acodec=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$in" | head -n 1)
+ach=$(num "$(ffprobe -v error -select_streams a:0 -show_entries stream=channels -of default=nw=1:nk=1 "$in" | head -n 1)")
+if [ -z "$acodec" ]; then
+  log "audio: no hay"
+elif [ "$acodec" = aac ] && [ "$ach" = 2 ]; then
+  log "audio: copia AAC estéreo"
+  set -- "$@" -map 0:a:0 -c:a:0 copy -disposition:a:0 default
+else
+  log "audio: AAC 2.0 a partir de $acodec ${ach}ch"
+  set -- "$@" -map 0:a:0 -c:a:0 aac -b:a:0 192k -ac:a:0 2 -disposition:a:0 default
+  if [ "$ach" -gt 2 ] || [ "$acodec" != aac ]; then
+    case $acodec in # solo códecs que MP4 acepta
+      ac3 | eac3 | mp3 | aac | alac | flac | opus | dts | truehd)
+        set -- "$@" -map 0:a:0 -c:a:1 copy -disposition:a:1 0 -strict -2 ;;
+      *) log "audio: no se conserva la pista original ($acodec no cabe en MP4)" ;;
+    esac
+  fi
+fi
+
+set -- "$@" -map_chapters 0 -map_metadata 0 -movflags +faststart -max_muxing_queue_size 4096 -f mp4 "$out"
+ffmpeg "$@"
