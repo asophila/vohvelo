@@ -23,6 +23,9 @@ Opciones:
   -p, --parallel N       slots por host (por defecto 1)
   -f, --file ARCHIVO     archivo auxiliar copiado a cada host (repetible)
   -t, --then CMD         comando local tras cada éxito: sh -c CMD _ entrada salida
+  -k, --check CMD        condición remota, una vez por host: si falla, el host no se usa
+  -w, --when CMD         condición remota antes de cada trabajo: si falla, el host espera
+  -o, --in-order         procesar en el orden dado (por defecto, los más grandes primero)
   -F, --force            reprocesar aunque la salida exista
   -n, --dry-run          mostrar el plan sin conectarse
   -r, --retries N        intentos por conexión/transferencia (por defecto 3)
@@ -39,6 +42,7 @@ die() { echo "vohvelo: $*" >&2; exit 2; }
 # --- Opciones: línea de comandos > archivo de configuración > valores por defecto
 CONFIG_FILE=~/.vohvelo.conf LOG_FILE=vohvelo.log BANDWIDTH_LIMIT="" COMPRESSION=false
 RETRIES=3 RETRY_DELAY=5 PARALLEL=1 FORCE=false DRY_RUN=false THEN="" HOSTS=() FILES=()
+CHECK="" WHEN="" WHEN_WAIT=60 NICE=19 ORDER=size
 declare -A cli=(); cli_hosts=(); cli_files=()
 while (($#)); do
   case $1 in
@@ -51,6 +55,9 @@ while (($#)); do
     -H|--host) cli_hosts+=("${2?}"); shift ;;
     -f|--file) cli_files+=("${2?}"); shift ;;
     -t|--then) cli[THEN]=${2?}; shift ;;
+    -k|--check) cli[CHECK]=${2?}; shift ;;
+    -w|--when) cli[WHEN]=${2?}; shift ;;
+    -o|--in-order) cli[ORDER]=input ;;
     -F|--force) cli[FORCE]=true ;;
     -n|--dry-run) cli[DRY_RUN]=true ;;
     -v|--version) echo "vohvelo $VERSION"; exit 0 ;;
@@ -67,6 +74,7 @@ for k in "${!cli[@]}"; do printf -v "$k" '%s' "${cli[$k]}"; done
 ((${#cli_hosts[@]})) && HOSTS=("${cli_hosts[@]}")
 ((${#cli_files[@]})) && FILES=("${cli_files[@]}")
 [[ $RETRIES =~ ^[1-9][0-9]*$ && $PARALLEL =~ ^[1-9][0-9]*$ ]] || die "-r y -p deben ser enteros >= 1"
+[[ $NICE =~ ^[0-9]+$ && $WHEN_WAIT =~ ^[0-9]+$ ]] || die "NICE y WHEN_WAIT deben ser enteros >= 0"
 
 # --- Argumentos posicionales (sin -H ni HOSTS en la configuración: sintaxis v2)
 if ((${#HOSTS[@]} == 0)); then
@@ -99,8 +107,13 @@ for i in "${!INPUTS[@]}"; do
   seen[$o]=$in IN[n]=$in OUT[n]=$o
   if [[ -e $o && $FORCE != true ]]; then SKIP+=("$n"); else Q+=("$n"); fi
 done
+if [[ $ORDER == size ]] && ((${#Q[@]} > 1)); then
+  mapfile -t Q < <(for n in "${Q[@]}"; do s=0; [[ -f ${IN[n]} ]] && s=$(wc -c <"${IN[n]}")
+    echo "$((s)) $n"; done | sort -k1,1nr -k2,2n | cut -d' ' -f2)
+fi
 
 ts() { printf '%(%H:%M:%S)T' -1; }
+progress() { local d=("$state"/done/*); echo "${#d[@]}/${#Q[@]}"; }
 dur() { local s=$1; ((s >= 60)) && printf '%dm%02ds' $((s / 60)) $((s % 60)) || printf '%ds' "$s"; }
 event() { printf '[%s] %-*s %-8s %s%s\n' "$(ts)" "$HW" "$1" "$2" "$3" "${4:+ ($4)}"; }
 logrow() { # host estado segundos entrada salida mensaje
@@ -126,7 +139,8 @@ state=$(mktemp -d /tmp/vohvelo.XXXXXX) || die "no se pudo crear el directorio te
 mkdir "$state/claim" "$state/done"
 SSHO=(-o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=15)
 [[ $COMPRESSION == true ]] && SSHO+=(-o Compression=yes)
-SCPO=()
+SCPO=() NP="" # prioridad baja en el remoto: no molestar a quien usa esa máquina
+((NICE)) && NP="nice -n $NICE \$(command -v ionice >/dev/null 2>&1 && echo ionice -c 3)"
 case $BANDWIDTH_LIMIT in # scp -l usa Kbit/s
   "") ;; *[kK]) SCPO=(-l $((${BANDWIDTH_LIMIT%?} * 8))) ;;
   *[mM]) SCPO=(-l $((${BANDWIDTH_LIMIT%?} * 8192))) ;; *) SCPO=(-l "$BANDWIDTH_LIMIT") ;;
@@ -158,7 +172,7 @@ job() { # corre la entrada n en el host hi
   ((rc)) || step xcp "$(lp "$in")" "$H:$rin" || { rc=$? msg="falló la copia de la entrada"; }
   if ((rc == 0)); then
     ssh "${SSHO[@]}" -o "ControlPath=$state/c$hi" -o ControlMaster=no -tt -q "$H" \
-      "cd $jd && sh -c $(q "$CMD") vohvelo $rin $rout </dev/null; s=\$?
+      "cd $jd && $NP sh -c $(q "$CMD") vohvelo $rin $rout </dev/null; s=\$?
        [ \$s = 0 ] && [ ! -f $rout ] && { echo 'vohvelo: el comando terminó sin crear \$2' >&2; s=1; }; exit \$s" \
       </dev/null >"$state/o$n" 2>&1
     s=$?
@@ -184,10 +198,10 @@ job() { # corre la entrada n en el host hi
   if ((rc)); then
     [[ -n $s ]] && printf '%s\n' "$s" >"$LOG_FILE.d/$n.err" && msg="$msg: ${s##*$'\n'}"
     printf 'FALLO\t%s\n' "$msg" >"$state/done/$n"
-    event "$H" FALLO "$in" "$(dur $((t1 - t0)))"; logrow "$H" FALLO $((t1 - t0)) "$in" "$out" "$msg"
+    event "$H" FALLO "$in" "$(dur $((t1 - t0))), $(progress)"; logrow "$H" FALLO $((t1 - t0)) "$in" "$out" "$msg"
   else
     printf 'ok\t\n' >"$state/done/$n"
-    event "$H" ok "$in" "$(dur $((t1 - t0)))"; logrow "$H" ok $((t1 - t0)) "$in" "$out" ""
+    event "$H" ok "$in" "$(dur $((t1 - t0))), $(progress)"; logrow "$H" ok $((t1 - t0)) "$in" "$out" ""
   fi
   return 0
 }
@@ -199,7 +213,14 @@ worker() { # un slot: toma entradas de la cola común hasta que no quede nada
       d=("$state"/done/*); ((${#d[@]} >= ${#Q[@]})) && return
       sleep 2; k=0; continue  # quedan entradas en curso en otros hosts: pueden volver a la cola
     fi
-    n=${Q[k++]}
+    n=${Q[k]}
+    [[ -d $state/claim/$n ]] && { k=$((k + 1)); continue; }
+    if [[ -n $WHEN ]] && ! rsh "$WHEN" >/dev/null 2>&1; then # host ocupado: esperar sin reclamar
+      mkdir "$state/pause$hi" 2>/dev/null && event "$H" pausa "--when no se cumple; reintenta cada ${WHEN_WAIT}s"
+      sleep "$WHEN_WAIT"; continue
+    fi
+    rmdir "$state/pause$hi" 2>/dev/null && event "$H" sigue "--when se cumple"
+    k=$((k + 1))
     mkdir "$state/claim/$n" 2>/dev/null && { job "$n" || return; }
   done
 }
@@ -248,6 +269,9 @@ for hi in "${!HOSTS[@]}"; do
      HD=$(retry rsh 'd=$(mktemp -d /tmp/vohvelo.XXXXXX) && mkdir "$d/files" && echo "$d"') &&
      HDIRS[hi]=$HD && { ((${#FILES[@]} == 0)) || retry xcp "${LF[@]}" "$H:$HD/files/"; }
   then
+    if [[ -n $CHECK ]] && ! rsh "cd $HD/files && $CHECK" >/dev/null 2>&1; then
+      event "$H" excluido "no cumple --check"; continue
+    fi
     for ((s = 0; s < slots; s++)); do worker & PIDS+=($!); done
   else
     event "$H" caído "no responde tras $RETRIES intentos"

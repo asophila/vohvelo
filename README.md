@@ -60,6 +60,8 @@ find ~/videos -name '*.mkv' | ./vohvelo.sh -H ana@pc1 -H bob@pc2:2 \
 
 ### Reanudar y probar
 
+- Los archivos más grandes van primero, así el último trabajo no es una película de 4 horas
+  en la máquina más lenta. Con `-o` se respeta el orden dado.
 - Si la salida ya existe, esa entrada se salta. Si cortas y vuelves a lanzar el mismo
   comando, sigue donde quedó. Con `-F` reprocesa todo.
 - `-n` muestra qué entrada va a qué salida y qué se saltaría, sin conectarse.
@@ -70,8 +72,8 @@ Una línea por evento:
 
 ```
 [21:04:11] ana@pc1  inicio   /home/yo/videos/a.mkv
-[21:06:40] ana@pc1  ok       /home/yo/videos/a.mkv (2m29s)
-[21:06:41] bob@pc2  FALLO    /home/yo/videos/roto.mkv (3s)
+[21:06:40] ana@pc1  ok       /home/yo/videos/a.mkv (2m29s, 1/43)
+[21:06:41] bob@pc2  FALLO    /home/yo/videos/roto.mkv (3s, 2/43)
 ok: 12  fallidos: 1  saltados: 30  tiempo: 41m03s
   FALLO /home/yo/videos/roto.mkv
 ```
@@ -85,6 +87,9 @@ El código de salida es 0 si nada falló, 1 si algo falló y 130 si lo interrump
 -p, --parallel N       slots por host (por defecto 1)
 -f, --file ARCHIVO     archivo auxiliar copiado a cada host (repetible)
 -t, --then CMD         comando local tras cada éxito: sh -c CMD _ entrada salida
+-k, --check CMD        condición remota, una vez por host: si falla, el host no se usa
+-w, --when CMD         condición remota antes de cada trabajo: si falla, el host espera
+-o, --in-order         procesar en el orden dado (por defecto, los más grandes primero)
 -F, --force            reprocesar aunque la salida exista
 -n, --dry-run          mostrar el plan sin conectarse
 -r, --retries N        intentos por conexión/transferencia (por defecto 3)
@@ -104,6 +109,24 @@ host y queda en la carpeta de trabajo de cada trabajo:
 `$2` = salida. Sirve para verificar, mover o avisar. Si falla, el trabajo cuenta como
 fallido, pero la salida se conserva.
 
+## Máquinas que también usa alguien
+
+Los hosts de una casa son de todo tipo y a veces alguien los está usando. Vohvelo trata
+de ser un buen invitado:
+
+- **Prioridad baja.** El comando remoto corre con `nice -n 19` (y `ionice -c 3` donde
+  exista), así quien usa esa máquina casi no lo nota. `NICE=0` en la configuración lo desactiva.
+- **`--check`** se evalúa una vez por host al conectar. Si falla, ese host queda fuera
+  y los demás siguen:
+  `-k 'command -v ffmpeg'`. Corre en la carpeta donde están los `-f`, así que puede usarlos.
+- **`--when`** se evalúa antes de cada trabajo. Si falla, ese host no toma trabajos y
+  vuelve a mirar cada `WHEN_WAIT` segundos (60 por defecto). Por ejemplo:
+  - `-w '! pgrep -x steam'`: no trabajar mientras alguien juega.
+  - `-w '[ -z "$(who)" ]'`: solo cuando nadie tiene sesión abierta.
+  - `-w '[ $(date +%H) -lt 8 ]'`: solo de madrugada.
+
+  Lo que ya estaba corriendo termina; `--when` solo decide si se empieza algo nuevo.
+
 ### Archivo de configuración
 
 `~/.vohvelo.conf` es bash. La línea de comandos manda sobre el archivo, y el archivo
@@ -117,6 +140,11 @@ COMPRESSION=true
 RETRIES=5
 RETRY_DELAY=5               # primera espera entre reintentos, en segundos (luego x2, x4…)
 PARALLEL=1
+CHECK='command -v ffmpeg'   # igual que -k
+WHEN='! pgrep -x steam'     # igual que -w
+WHEN_WAIT=60                # segundos entre intentos de --when
+NICE=19                     # 0 = sin bajar la prioridad
+ORDER=size                  # size = grandes primero; input = orden dado (-o)
 ```
 
 Si hay hosts (por `-H` o `HOSTS`), los argumentos son `<comando> <entrada>... <salida>`.
@@ -135,10 +163,10 @@ Cuando un trabajo falla, las últimas 20 líneas de su salida quedan en
 
 ## Cómo funciona
 
-1. Cada slot reclama la siguiente entrada libre de la cola (con `mkdir` como lock).
+1. Cada slot, si `--when` se cumple, reclama la siguiente entrada libre de la cola (con `mkdir` como lock).
 2. Crea una carpeta temporal propia en el remoto (`/tmp/vohvelo.*`).
 3. Copia la entrada con `scp`. Si falla, reintenta con espera creciente.
-4. Ejecuta `sh -c <comando> vohvelo <entrada> <salida>` en esa carpeta. El comando no se reintenta.
+4. Ejecuta `nice sh -c <comando> vohvelo <entrada> <salida>` en esa carpeta. El comando no se reintenta.
 5. Trae la salida como `<salida>.part` y la renombra al terminar, así nunca queda un archivo a medias.
 6. Corre `--then`, si lo hay.
 7. Borra la carpeta remota y anota el resultado.
@@ -180,7 +208,7 @@ Si ya lo usas, probablemente no necesitas vohvelo. Las diferencias:
 | | vohvelo | GNU parallel |
 |---|---|---|
 | Qué necesita | bash, ssh y scp local; `sh` en el remoto | perl local; perl y rsync en el remoto |
-| Tamaño | ~230 líneas | ~15.000 líneas, un manual enorme |
+| Tamaño | ~260 líneas | ~15.000 líneas, un manual enorme |
 | Reanudar | salta lo que ya tiene salida, sin estado guardado | `--joblog` + `--resume` |
 | Salida en otra carpeta | `'/staging/{stem}.mp4'` | `--return` trae al mismo camino relativo; moverla es aparte |
 | Acción local por trabajo | `--then` | no hay; hay que envolverlo |
