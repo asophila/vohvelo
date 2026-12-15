@@ -45,7 +45,7 @@ die() { echo "vohvelo: $*" >&2; exit 2; }
 # --- Opciones: línea de comandos > archivo de configuración > valores por defecto
 CONFIG_FILE=~/.vohvelo.conf LOG_FILE=vohvelo.log BANDWIDTH_LIMIT="" COMPRESSION=false
 RETRIES=3 RETRY_DELAY=5 PARALLEL=1 FORCE=false DRY_RUN=false THEN="" HOSTS=() FILES=()
-CHECK="" WHEN="" WHEN_WAIT=60 NICE=19 ORDER=size
+CHECK="" WHEN="" WHEN_WAIT=60 NICE=19 ORDER=size DEAD_WAIT=60 DEAD_MAX=21600
 declare -A cli=() cli_hmap=() HOST_MAP=(); cli_hosts=(); cli_files=(); cli_map=(); MAP=()
 while (($#)); do
   case $1 in
@@ -82,7 +82,8 @@ for k in "${!cli[@]}"; do printf -v "$k" '%s' "${cli[$k]}"; done
 ((${#cli_map[@]})) && MAP=("${cli_map[@]}")
 for h in "${!cli_hmap[@]}"; do HOST_MAP[$h]=${cli_hmap[$h]}; done
 [[ $RETRIES =~ ^[1-9][0-9]*$ && $PARALLEL =~ ^[1-9][0-9]*$ ]] || die "-r y -p deben ser enteros >= 1"
-[[ $NICE =~ ^[0-9]+$ && $WHEN_WAIT =~ ^[0-9]+$ ]] || die "NICE y WHEN_WAIT deben ser enteros >= 0"
+[[ "$NICE $WHEN_WAIT $DEAD_WAIT $DEAD_MAX" =~ ^[0-9]+\ [0-9]+\ [1-9][0-9]*\ [0-9]+$ ]] ||
+  die "NICE, WHEN_WAIT y DEAD_MAX deben ser enteros >= 0; DEAD_WAIT >= 1"
 
 # --- Argumentos posicionales (sin -H ni HOSTS en la configuración: sintaxis v2)
 if ((${#HOSTS[@]} == 0)); then
@@ -188,7 +189,7 @@ retry() { # reintenta con espera creciente: RETRY_DELAY, x2, x4...
     sleep "$delay"; delay=$((delay * 2))
   done
 }
-step() { retry "$@" && return 0; retry rsh true >/dev/null && return 1 || return 2; } # 2 = host caído
+step() { retry "$@" && return 0; retry rsh true >/dev/null 2>&1 && return 1 || return 2; } # 2 = host caído
 
 job() { # corre la entrada n en el host hi
   local n=$1 in=${IN[$1]} out=${OUT[$1]} t0 t1 rc=0 msg="" s jd rin rout din="" dout="" via="" prep
@@ -211,7 +212,7 @@ job() { # corre la entrada n en el host hi
       </dev/null >"$state/o$n" 2>&1
     s=$?
     if ((s)); then
-      ((s == 255)) && ! retry rsh true >/dev/null && rc=2 || rc=1
+      ((s == 255)) && ! retry rsh true >/dev/null 2>&1 && rc=2 || rc=1
       msg="el comando falló (código $s)"
     fi
   fi
@@ -221,6 +222,8 @@ job() { # corre la entrada n en el host hi
     ((rc)) || seen "$(hpart "$out" "$n")" ||
       { rc=1 msg="$H escribió $rout, pero aquí no aparece en 30s (¿-m correcto?)"; }
     ((rc)) || mv -f -- "$(hpart "$out" "$n")" "$out" || { rc=1 msg="no se pudo renombrar la salida en el NAS"; }
+    # Si falló (o el host cayó y no puede limpiar), el resto a medias se borra desde aquí
+    ((rc == 0)) || rm -f -- "$(hpart "$out" "$n")"
   else
     ((rc)) || [[ $out != */* ]] || mkdir -p -- "${out%/*}" || { rc=1 msg="no se pudo crear la carpeta de salida"; }
     ((rc)) || step xcp "$H:$rout" "$(lp "$out").part" || { rc=$? msg="falló la copia de la salida"; }
@@ -248,11 +251,38 @@ job() { # corre la entrada n en el host hi
   return 0
 }
 
-worker() { # un slot: toma entradas de la cola común hasta que no quede nada
+# shellcheck disable=SC2016 # el $d de mktemp se expande en el remoto, no aquí
+hup() { # conecta el host hi y le prepara una carpeta; su ruta queda en HD y en $state/hd$hi
+  ssh -o "ControlPath=$state/c$hi" -O exit "$H" >/dev/null 2>&1; rm -f -- "$state/c$hi"
+  retry ssh "${SSHO[@]}" -o "ControlPath=$state/c$hi" -o ControlMaster=yes -o ControlPersist=yes \
+    -fN "$H" </dev/null >/dev/null &&
+  HD=$(retry rsh 'd=$(mktemp -d /tmp/vohvelo.XXXXXX) && mkdir "$d/files" && echo "$d"') &&
+  printf %s "$HD" >"$state/hd$hi" && { ((${#FILES[@]} == 0)) || retry xcp "${LF[@]}" "$H:$HD/files/"; }
+}
+alldone() { local fin=("$state"/done/*); ((${#fin[@]} >= ${#Q[@]})); }
+revive() { # $1 = slot. Host caído: el slot 0 lo sondea cada DEAD_WAIT s hasta DEAD_MAX s y lo
+  local t=0 old=$HD  # vuelve a preparar (pudo reiniciarse); los otros slots lo esperan
+  if (($1 == 0)); then
+    event "$H" espera "sin conexión; reintenta cada ${DEAD_WAIT}s por hasta $(dur "$DEAD_MAX")"
+    while ((t < DEAD_MAX)) && [[ ! -e $state/stop ]] && ! alldone; do
+      sleep "$DEAD_WAIT"; t=$((t + DEAD_WAIT))
+      rsh true >/dev/null 2>&1 || continue
+      rsh "rm -rf $old" >/dev/null 2>&1
+      if hup; then rm -f "$state/dead$hi"; event "$H" vuelve "de nuevo en línea"; return 0; fi
+    done
+    ((t < DEAD_MAX)) || event "$H" abandona "sin conexión por $(dur "$t")"
+    : >"$state/gone$hi"; return 1
+  fi
+  while [[ -e $state/dead$hi && ! -e $state/gone$hi && ! -e $state/stop ]]; do sleep 2; done
+  [[ ! -e $state/dead$hi ]] && HD=$(<"$state/hd$hi")
+}
+
+worker() { # $1 = slot: toma entradas de la cola común hasta que no quede nada
   local k=0 n fin
-  while [[ ! -e $state/stop && ! -e $state/dead$hi ]]; do
+  while [[ ! -e $state/stop ]]; do
+    if [[ -e $state/dead$hi ]]; then revive "$1" || return; k=0; continue; fi
     if ((k >= ${#Q[@]})); then
-      fin=("$state"/done/*); ((${#fin[@]} >= ${#Q[@]})) && return
+      alldone && return
       sleep 2; k=0; continue  # quedan entradas en curso en otros hosts: pueden volver a la cola
     fi
     n=${Q[k]}
@@ -263,7 +293,7 @@ worker() { # un slot: toma entradas de la cola común hasta que no quede nada
     fi
     rmdir "$state/pause$hi" 2>/dev/null && event "$H" sigue "--when se cumple"
     k=$((k + 1))
-    mkdir "$state/claim/$n" 2>/dev/null && { job "$n" || return; }
+    mkdir "$state/claim/$n" 2>/dev/null && job "$n" # si el host cae, la vuelta del ciclo espera
   done
 }
 
@@ -271,7 +301,7 @@ finish() { # $1 = código de salida
   local n st msg ok=0 bad=() t
   for hi in "${!HN[@]}"; do
     H=${HN[hi]}
-    [[ -n ${HDIRS[hi]:-} ]] && rsh "rm -rf ${HDIRS[hi]}" >/dev/null 2>&1
+    [[ -f $state/hd$hi ]] && rsh "rm -rf $(<"$state/hd$hi")" >/dev/null 2>&1
     ssh -o "ControlPath=$state/c$hi" -O exit "$H" >/dev/null 2>&1
   done
   for n in "${Q[@]}"; do
@@ -299,7 +329,7 @@ on_signal() {
 }
 
 printf -v T0 '%(%s)T' -1
-HN=() HDIRS=() PIDS=() LF=(); declare -A HMAP=()
+HN=() PIDS=() LF=(); declare -A HMAP=()
 for f in "${FILES[@]}"; do LF+=("$(lp "$f")"); done
 set -m # cada slot en su propio grupo de procesos, para poder matarlo entero
 trap on_signal INT TERM
@@ -307,16 +337,11 @@ for hi in "${!HOSTS[@]}"; do
   spec=${HOSTS[hi]} slots=$PARALLEL
   [[ $spec =~ ^(.+):([0-9]+)$ ]] && spec=${BASH_REMATCH[1]} slots=${BASH_REMATCH[2]}
   H=$spec HN[hi]=$spec HMAP[$hi]=${HOST_MAP[$spec]:-}$'\n'$(printf '%s\n' "${MAP[@]}")
-  # shellcheck disable=SC2016 # el $d de mktemp se expande en el remoto, no aquí
-  if retry ssh "${SSHO[@]}" -o "ControlPath=$state/c$hi" -o ControlMaster=yes -o ControlPersist=yes \
-       -fN "$H" </dev/null >/dev/null &&
-     HD=$(retry rsh 'd=$(mktemp -d /tmp/vohvelo.XXXXXX) && mkdir "$d/files" && echo "$d"') &&
-     HDIRS[hi]=$HD && { ((${#FILES[@]} == 0)) || retry xcp "${LF[@]}" "$H:$HD/files/"; }
-  then
+  if hup; then
     if [[ -n $CHECK ]] && ! rsh "cd $HD/files && $CHECK" >/dev/null 2>&1; then
       event "$H" excluido "no cumple --check"; continue
     fi
-    for ((s = 0; s < slots; s++)); do worker & PIDS+=($!); done
+    for ((s = 0; s < slots; s++)); do worker "$s" & PIDS+=($!); done
   else
     event "$H" caído "no responde tras $RETRIES intentos"
   fi

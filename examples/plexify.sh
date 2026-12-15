@@ -7,11 +7,17 @@
 # PLEXIFY_ENC=libx264|h264_nvenc|h264_qsv|h264_vaapi fuerza el codificador.
 # Con NVENC también decodifica y escala en la GPU (si falla, reintenta por CPU);
 # PLEXIFY_HWDEC=no lo desactiva.
+# Si SALIDA está en la red (NFS, SMB...), codifica en un disco local (PLEXIFY_TMP, por
+# defecto ~/.cache/plexify) y copia al final una sola vez; sin espacio, escribe directo.
 set -eu
 in=$1 out=$2
 [ -f "$in" ] || { echo "plexify: no existe $in" >&2; exit 1; }
 exec 3>&2 # los mensajes de plexify van por 3: el stderr de ffmpeg puede ir a otro lado
 log() { echo "plexify: $*" >&3; }
+scratch="" gerr=""
+cleanup() { rm -f -- ${scratch:+"$scratch"} ${gerr:+"$gerr"}; }
+trap cleanup EXIT
+trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM # para que corra cleanup
 
 # Un campo de un stream (por índice absoluto) o del formato.
 sget() { ffprobe -v error -select_streams "$1" -show_entries "stream=$2" -of default=nw=1:nk=1 "$in" | head -n 1; }
@@ -87,6 +93,25 @@ else
     fi
   fi
 fi
+# --- Destino. +faststart reescribe el archivo entero al terminar: sobre la red sería otra
+# lectura y escritura completas. Si la carpeta de salida es de red, se codifica en un
+# disco local y se copia una vez; si no hay espacio, se escribe directo sin faststart
+# (Plex y sus clientes leen igual el índice al final).
+dst=$out fast=yes
+case $(stat -f -c %T -- "$(dirname -- "$out")" 2>/dev/null) in
+  nfs* | cifs | smb* | fuse* | 9p | ceph | afs | lustre | gpfs)
+    base=${PLEXIFY_TMP:-${XDG_CACHE_HOME:-$HOME/.cache}/plexify}
+    mkdir -p "$base" 2>/dev/null || true
+    find "$base" -maxdepth 1 -name 'plexify.*' -mmin +720 -exec rm -f {} + 2>/dev/null || true # restos de cortes
+    need=$(($(num "$(wc -c <"$in")") * 2 / 1024 + 1048576)) # KiB: doble (por si hay otro slot) + 1 GiB
+    free=$(num "$(df -Pk "$base" 2>/dev/null | awk 'NR == 2 { print $4 }')")
+    if [ "$free" -ge "$need" ] && scratch=$(mktemp "$base/plexify.XXXXXX" 2>/dev/null); then
+      dst=$scratch; log "salida en red: codifica en $base y copia al final"
+    else
+      fast=no; log "salida en red y sin espacio en $base: escribe directo, sin faststart"
+    fi ;;
+esac
+
 mode=cpu
 [ "$copy" = no ] && [ "${enc:-}" = h264_nvenc ] && [ "${PLEXIFY_HWDEC:-}" != no ] && mode=gpu
 [ "$copy" = no ] && log "video: recodifica $vcodec ${pix} ${h}p hdr=$hdr con $enc ($( [ $mode = gpu ] && echo "decodifica en GPU" || echo "decodifica en CPU"))"
@@ -133,7 +158,8 @@ else
   fi
 fi
 
-set -- "$@" -map_chapters 0 -map_metadata 0 -movflags +faststart -max_muxing_queue_size 4096 -f mp4 "$out"
+[ $fast = yes ] && set -- "$@" -movflags +faststart
+set -- "$@" -map_chapters 0 -map_metadata 0 -max_muxing_queue_size 4096 -f mp4 "$dst"
 ffmpeg "$@"
 }
 
@@ -143,6 +169,10 @@ else
   gerr=$(mktemp "${TMPDIR:-/tmp}/plexify.XXXXXX")
   if ! encode gpu 2>"$gerr"; then
     log "la GPU no pudo con este archivo ($(grep -v '^frame=' "$gerr" | grep -m1 -E 'lacking|Impossible|rror' | cut -c1-100)); reintento decodificando en CPU"
-    rm -f "$gerr"; retry=1; encode cpu
-  else rm -f "$gerr"; fi
+    retry=1; encode cpu
+  fi
+fi
+if [ -n "$scratch" ]; then
+  log "copia el resultado ($(($(wc -c <"$scratch") / 1048576)) MiB) a $(dirname -- "$out")"
+  cp -- "$scratch" "$out" || { rm -f -- "$out"; exit 1; }
 fi
