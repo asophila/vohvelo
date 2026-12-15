@@ -11,7 +11,7 @@ HOST=${VOHVELO_TEST_HOST:-$USER@localhost}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/vohvelo-test.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 CONF=$WORK/test.conf
-printf 'RETRIES=2\nRETRY_DELAY=1\n' >"$CONF"
+printf 'RETRIES=2\nRETRY_DELAY=1\nWHEN_WAIT=1\n' >"$CONF"
 pass=0 fail=0 failed=()
 ok() { echo "  ok   $*"; }
 no() { echo "  FAIL $*"; bad=1; }
@@ -188,6 +188,51 @@ t13() {
   check "shellcheck sin advertencias" shellcheck "$ROOT/vohvelo.sh" "$ROOT"/examples/*.sh
 }
 
+t14() {
+  echo a >a.txt; echo 'echo hola' >aux.sh
+  vv -H "$HOST" -k 'command -v no-existe-este-programa' 'cp "$1" "$2"' a.txt '{stem}.out' >out 2>&1
+  check "--check falla: exit 1" [ $? = 1 ]
+  check "host excluido" grep -q 'excluido' out
+  check "sin salida" [ ! -e a.out ]
+  vv -H "$HOST" -f aux.sh -k 'command -v sh && test -f aux.sh' 'cp "$1" "$2"' a.txt '{stem}.out' >out 2>&1
+  check "--check se cumple (ve los -f): exit 0" [ $? = 0 ]
+}
+
+t15() {
+  echo a >a.txt; echo b >b.txt
+  vv -H "$HOST" 'ps -o ni= -p $$ | tr -d " " >"$2"' a.txt '{stem}.out' >/dev/null 2>&1
+  check "nice 19 por defecto" [ "$(cat a.out)" = 19 ]
+  printf 'NICE=0\n' | cat "$CONF" - >nice.conf
+  "$V" -c nice.conf -H "$HOST" 'ps -o ni= -p $$ | tr -d " " >"$2"' b.txt '{stem}.out' >/dev/null 2>&1
+  check "NICE=0 lo desactiva" [ "$(cat b.out)" = 0 ]
+}
+
+t16() {
+  local flag=/tmp/vohvelo-test-ocupado.$$
+  echo a >a.txt; echo b >b.txt
+  remote "touch $flag"
+  vv -H "$HOST:2" -w "test ! -e $flag" 'cp "$1" "$2"' a.txt b.txt '{stem}.out' >out 2>&1 &
+  local pid=$!
+  sleep 4
+  check "en pausa mientras no se cumple" [ ! -e a.out -a ! -e b.out ]
+  check "evento pausa" grep -q ' pausa ' out
+  remote "rm -f $flag"
+  wait "$pid"
+  check "al cumplirse termina: exit 0" [ $? = 0 ]
+  check "evento sigue (una sola vez por host)" [ "$(grep -c ' sigue ' out)" = 1 ]
+  check "las dos salidas" [ -f a.out -a -f b.out ]
+}
+
+t17() {
+  head -c 1000 /dev/zero >chico.bin; head -c 3000 /dev/zero >grande.bin; head -c 2000 /dev/zero >medio.bin
+  vv -n -H nadie@host.invalido 'cp "$1" "$2"' chico.bin grande.bin medio.bin '{stem}.out' >out 2>&1
+  check "los más grandes primero" [ "$(grep -o '^[a-z]*\.bin' out | paste -sd' ' -)" = "grande.bin medio.bin chico.bin" ]
+  vv -n -o -H nadie@host.invalido 'cp "$1" "$2"' chico.bin grande.bin medio.bin '{stem}.out' >out 2>&1
+  check "-o respeta el orden" [ "$(grep -o '^[a-z]*\.bin' out | paste -sd' ' -)" = "chico.bin grande.bin medio.bin" ]
+  vv -H "$HOST" 'cp "$1" "$2"' chico.bin grande.bin medio.bin '{stem}.out' >out 2>&1
+  check "progreso 1/3 .. 3/3" [ "$(grep -o '[0-9]/3)' out | sort | paste -sd' ' -)" = "1/3) 2/3) 3/3)" ]
+}
+
 SEL=("$@")
 echo "host de prueba: $HOST"
 remote true || { echo "no se puede entrar por ssh a $HOST sin contraseña" >&2; exit 2; }
@@ -204,5 +249,9 @@ run 10 "Ctrl-C a mitad"
 run 11 "-n (dry run)"
 run 12 "examples/plexify.sh y plex-replace.sh"
 run 13 "shellcheck"
+run 14 "--check excluye hosts que no sirven"
+run 15 "nice en el remoto"
+run 16 "--when pausa y sigue"
+run 17 "los más grandes primero y progreso"
 echo "pasaron: $pass  fallaron: $fail${failed:+  (${failed[*]})}"
 ((fail == 0))
