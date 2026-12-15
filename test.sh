@@ -2,6 +2,7 @@
 # Pruebas de aceptación de vohvelo.
 #   ./test.sh                                   # contra localhost (ssh sin contraseña)
 #   VOHVELO_TEST_HOST=user@host ./test.sh       # contra otro host
+#   VOHVELO_TEST_MAP=/mnt/nas=/var/mnt/nas      # caso 18: carpeta compartida (local=remota)
 # Requiere ffmpeg/ffprobe local (para generar videos) y en el remoto (casos 1 y 12).
 # Uso: ./test.sh [número de caso...]
 set -uo pipefail
@@ -233,6 +234,37 @@ t17() {
   check "progreso 1/3 .. 3/3" [ "$(grep -o '[0-9]/3)' out | sort | paste -sd' ' -)" = "1/3) 2/3) 3/3)" ]
 }
 
+t18() {
+  local map=${VOHVELO_TEST_MAP:-} L R N
+  [[ -z $map && $HOST == *@localhost ]] && map=$WORK=$WORK
+  [[ -n $map ]] || { echo "  (sin VOHVELO_TEST_MAP: se omite)"; return; }
+  L=${map%%=*} R=${map#*=} N=.vohvelo-test.$$
+  mkdir -p "$L/$N/a b" || { no "no se puede escribir en $L"; return; }
+  echo "en el nas" >"$L/$N/a b/x ñ.txt"; echo otro >"$L/$N/a b/y.txt"; echo z >"$L/$N/a b/z.txt"
+  vv -H "$HOST" -m "$map" 'cp "$1" "$2"' "$L/$N/a b/x ñ.txt" '{dir}/sub/{stem}.out' >out 2>&1
+  check "directo: exit 0" [ $? = 0 ]
+  check "directo: lee y escribe en el NAS" grep -q 'lee del NAS, escribe en el NAS' out
+  check "directo: salida correcta" [ "$(cat "$L/$N/a b/sub/x ñ.out" 2>/dev/null)" = "en el nas" ]
+  vv -H "$HOST" -m "$L=/proc/no-existe" 'cp "$1" "$2"' "$L/$N/a b/y.txt" '{dir}/{stem}.out' >out 2>&1
+  check "el host no lo ve: copia y funciona" [ $? = 0 -a "$(cat "$L/$N/a b/y.out" 2>/dev/null)" = otro ]
+  check "el host no lo ve: sin NAS" eval "! grep -q NAS out"
+  if [[ $HOST != *@localhost ]]; then
+    echo z >z.txt
+    vv -H "$HOST" -m "$L=/tmp/vohvelo-test-mal.$$" 'cp "$1" "$2"' z.txt "$L/$N/{stem}.out" >out 2>&1
+    check "mapeo equivocado: falla" [ $? = 1 ]
+    check "mapeo equivocado: lo explica" grep -q -- '-m correcto' vohvelo.log
+    remote "rm -rf /tmp/vohvelo-test-mal.$$"
+  fi
+  set -m
+  "$V" -c "$CONF" -H "$HOST" -m "$map" 'sleep 37; cp "$1" "$2"' "$L/$N/a b/z.txt" '{dir}/{stem}.lento' >out 2>&1 &
+  local pid=$!
+  set +m
+  sleep 3; kill -INT "$pid"; wait "$pid"
+  check "Ctrl-C: exit 130" [ $? = 130 ]
+  check "Ctrl-C: sin .vohvelo.* en el NAS" [ -z "$(find "$L/$N" -name '.vohvelo.*')" ]
+  rm -rf "${L:?}/$N"
+}
+
 SEL=("$@")
 echo "host de prueba: $HOST"
 remote true || { echo "no se puede entrar por ssh a $HOST sin contraseña" >&2; exit 2; }
@@ -253,5 +285,6 @@ run 14 "--check excluye hosts que no sirven"
 run 15 "nice en el remoto"
 run 16 "--when pausa y sigue"
 run 17 "los más grandes primero y progreso"
+run 18 "almacenamiento compartido (-m)"
 echo "pasaron: $pass  fallaron: $fail${failed:+  (${failed[*]})}"
 ((fail == 0))

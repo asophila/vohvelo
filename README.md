@@ -90,6 +90,7 @@ El código de salida es 0 si nada falló, 1 si algo falló y 130 si lo interrump
 -k, --check CMD        condición remota, una vez por host: si falla, el host no se usa
 -w, --when CMD         condición remota antes de cada trabajo: si falla, el host espera
 -o, --in-order         procesar en el orden dado (por defecto, los más grandes primero)
+-m, --map LOCAL=REMOTO almacenamiento compartido (NAS): ver más abajo
 -F, --force            reprocesar aunque la salida exista
 -n, --dry-run          mostrar el plan sin conectarse
 -r, --retries N        intentos por conexión/transferencia (por defecto 3)
@@ -127,6 +128,28 @@ de ser un buen invitado:
 
   Lo que ya estaba corriendo termina; `--when` solo decide si se empieza algo nuevo.
 
+## Archivos en un NAS
+
+Si los archivos viven en un NAS que montan tanto tu máquina como los hosts, no tiene
+sentido que cada video viaje NAS → tu máquina → host → tu máquina → NAS. Con `-m` le
+dices a vohvelo dónde ve el host esa misma carpeta, y el host lee y escribe directo:
+
+```sh
+find /mnt/nas/tv -name '*.mkv' | ./vohvelo.sh \
+    -H ana@pc1 -m /mnt/nas=/var/mnt/nas \
+    -H bob@mac -m /mnt/nas=/Volumes/nas \
+    'ffmpeg -i "$1" -c:v libx264 -crf 23 "$2"' - '{dir}/{stem}.mp4'
+```
+
+- `-m` después de un `-H` vale para ese host; antes de todo `-H`, para todos. Se puede repetir.
+- La entrada se lee directo si el host la ve con el mismo tamaño. Si no la ve (NAS no
+  montado, otra ruta), se copia como siempre.
+- La salida se escribe en el NAS como `.vohvelo.<nombre>` (oculto, para que Plex no la
+  indexe a medias) y se renombra al terminar.
+- Al final, vohvelo comprueba que la salida aparece **en tu máquina** donde corresponde.
+  Si el mapeo apunta a otro lado, el trabajo falla con un mensaje claro.
+- La línea de `inicio` dice `(lee del NAS, escribe en el NAS)` cuando se usa.
+
 ### Archivo de configuración
 
 `~/.vohvelo.conf` es bash. La línea de comandos manda sobre el archivo, y el archivo
@@ -145,6 +168,8 @@ WHEN='! pgrep -x steam'     # igual que -w
 WHEN_WAIT=60                # segundos entre intentos de --when
 NICE=19                     # 0 = sin bajar la prioridad
 ORDER=size                  # size = grandes primero; input = orden dado (-o)
+MAP=(/mnt/nas=/var/mnt/nas) # -m para todos los hosts
+HOST_MAP[bob@mac]=/mnt/nas=/Volumes/nas   # -m para un host (varios: uno por línea)
 ```
 
 Si hay hosts (por `-H` o `HOSTS`), los argumentos son `<comando> <entrada>... <salida>`.
@@ -165,9 +190,9 @@ Cuando un trabajo falla, las últimas 20 líneas de su salida quedan en
 
 1. Cada slot, si `--when` se cumple, reclama la siguiente entrada libre de la cola (con `mkdir` como lock).
 2. Crea una carpeta temporal propia en el remoto (`/tmp/vohvelo.*`).
-3. Copia la entrada con `scp`. Si falla, reintenta con espera creciente.
+3. Copia la entrada con `scp` (o, con `-m`, la lee directo del NAS). Si falla, reintenta con espera creciente.
 4. Ejecuta `nice sh -c <comando> vohvelo <entrada> <salida>` en esa carpeta. El comando no se reintenta.
-5. Trae la salida como `<salida>.part` y la renombra al terminar, así nunca queda un archivo a medias.
+5. Trae la salida como `<salida>.part` (o la escribe en el NAS como `.vohvelo.<nombre>`) y la renombra al terminar, así nunca queda un archivo a medias.
 6. Corre `--then`, si lo hay.
 7. Borra la carpeta remota y anota el resultado.
 
@@ -208,9 +233,10 @@ Si ya lo usas, probablemente no necesitas vohvelo. Las diferencias:
 | | vohvelo | GNU parallel |
 |---|---|---|
 | Qué necesita | bash, ssh y scp local; `sh` en el remoto | perl local; perl y rsync en el remoto |
-| Tamaño | ~260 líneas | ~15.000 líneas, un manual enorme |
+| Tamaño | ~300 líneas | ~15.000 líneas, un manual enorme |
 | Reanudar | salta lo que ya tiene salida, sin estado guardado | `--joblog` + `--resume` |
 | Salida en otra carpeta | `'/staging/{stem}.mp4'` | `--return` trae al mismo camino relativo; moverla es aparte |
+| NAS compartido | `-m`: el host lee y escribe directo | a mano, sin `--transfer`, cuidando la ruta en cada host |
 | Acción local por trabajo | `--then` | no hay; hay que envolverlo |
 | Archivos auxiliares, reintentos, hosts caídos | sí | sí (`--basefile`, `--retries`) |
 | Todo lo demás | no | sí |
