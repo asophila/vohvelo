@@ -166,6 +166,8 @@ PARALLEL=1
 CHECK='command -v ffmpeg'   # igual que -k
 WHEN='! pgrep -x steam'     # igual que -w
 WHEN_WAIT=60                # segundos entre intentos de --when
+DEAD_WAIT=60                # segundos entre intentos de reconectar un host caído
+DEAD_MAX=21600              # tras cuánto sin respuesta se abandona ese host (0 = enseguida)
 NICE=19                     # 0 = sin bajar la prioridad
 ORDER=size                  # size = grandes primero; input = orden dado (-o)
 MAP=(/mnt/nas=/var/mnt/nas) # -m para todos los hosts
@@ -197,8 +199,11 @@ Cuando un trabajo falla, las últimas 20 líneas de su salida quedan en
 7. Borra la carpeta remota y anota el resultado.
 
 Cada host usa una sola conexión SSH, que comparten sus slots. Si un host deja de
-responder, su trabajo vuelve a la cola y lo siguen los demás. Ctrl-C mata los procesos
-remotos y no deja `.part` ni temporales.
+responder, su trabajo vuelve a la cola y lo siguen los demás; vohvelo borra desde tu
+máquina lo que el host dejó a medias en el NAS. Mientras tanto vuelve a probar el host
+cada `DEAD_WAIT` segundos (60) y, si regresa (aunque se haya reiniciado), lo prepara de
+nuevo y sigue usándolo. Pasadas `DEAD_MAX` segundos (6 h) sin él, lo da por perdido.
+Ctrl-C mata los procesos remotos y no deja `.part` ni temporales.
 
 ## Receta: biblioteca de Plex
 
@@ -212,6 +217,11 @@ H.264 8 bits SDR con AAC estéreo por defecto.
 - Conserva el audio original como segunda pista cuando es multicanal.
 - Con NVENC también decodifica, escala y convierte el HDR en la GPU: 2–3 veces más rápido
   que por CPU. Si la GPU no soporta ese archivo, reintenta por CPU solo.
+- Si la salida va a una carpeta de red (NFS, SMB…), codifica en un disco local del host
+  (`PLEXIFY_TMP`, por defecto `~/.cache/plexify`) y copia el resultado una sola vez.
+  `+faststart` (el índice al principio, para empezar a reproducir enseguida) reescribe el
+  archivo entero: sobre la red costaría otra lectura y escritura completas. Si no hay
+  espacio local, escribe directo sin `+faststart`.
 
 NVENC exige que ffmpeg y el driver de NVIDIA se entiendan: ffmpeg 9 pide el driver 610
 o más nuevo. Con un driver anterior, un ffmpeg 8 estático (p. ej. de
@@ -220,6 +230,8 @@ o más nuevo. Con un driver anterior, un ffmpeg 8 estático (p. ej. de
 
 [`examples/plex-replace.sh`](examples/plex-replace.sh) corre en tu máquina como `--then`.
 Verifica el resultado, extrae los subtítulos de texto a `.srt` y reemplaza el original.
+Si el convertido está en el mismo disco que el original (p. ej. `'{dir}/.{stem}.tmp.mp4'`
+en un NAS), lo renombra en vez de copiarlo.
 
 ```sh
 find /media/tv -name '*.mkv' | ./vohvelo.sh -H ana@pc1 -f examples/plexify.sh \

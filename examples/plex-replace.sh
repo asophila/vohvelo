@@ -39,10 +39,14 @@ for i in $(p s stream=index "$orig"); do
   ffmpeg -nostdin -v error -i "$orig" -map "0:$i" -c:s srt "$srt" || { rm -f "$srt"; die "falló extraer $srt"; }
 done
 
-# --- 3 y 4. Copiar a un temporal en la misma carpeta, ajustar dueño/permisos y mover
+# --- 3 y 4. Pasar a un temporal en la misma carpeta, ajustar dueño/permisos y mover.
+# Si el convertido ya está en ese sistema de archivos, mv es un rename: en un NAS evita
+# leer y escribir el archivo entero otra vez por la red. Si algo falla, vuelve a su lugar.
 tmp=$dir/.$stem.mp4.plex-replace.$$
-trap 'rm -f "$tmp"' EXIT
-cp -- "$new" "$tmp"
+trap '[ ! -e "$tmp" ] || mv -f -- "$tmp" "$new"' EXIT
+if [ "$(stat -c %d -- "$new" 2>/dev/null || stat -f %d -- "$new")" = \
+     "$(stat -c %d -- "$dir" 2>/dev/null || stat -f %d -- "$dir")" ]; then mv -- "$new" "$tmp"
+else trap 'rm -f "$tmp"' EXIT; cp -- "$new" "$tmp"; fi
 if own=$(stat -c '%u:%g' -- "$orig" 2>/dev/null); then mode=$(stat -c '%a' -- "$orig")   # GNU
 else own=$(stat -f '%u:%g' -- "$orig"); mode=$(stat -f '%Lp' -- "$orig"); fi          # BSD/macOS
 chown "$own" "$tmp" 2>/dev/null || echo "plex-replace: no se pudo cambiar el dueño a $own" >&2
@@ -52,5 +56,5 @@ if ! [ "$orig" -ef "$target" ]; then # mismo archivo = el original ya era <stem>
   if [ -n "${PLEX_REPLACE_TRASH:-}" ]; then mkdir -p "$PLEX_REPLACE_TRASH" && mv -- "$orig" "$PLEX_REPLACE_TRASH/"
   else rm -f -- "$orig"; fi
 fi
-[ "$new" -ef "$target" ] || rm -f -- "$new"
+[ ! -e "$new" ] || [ "$new" -ef "$target" ] || rm -f -- "$new"
 echo "plex-replace: $orig -> $target" >&2
