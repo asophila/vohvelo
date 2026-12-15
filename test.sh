@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# Los comandos para el remoto van entre comillas simples a propósito: $1 y $2 se expanden allá.
+# shellcheck disable=SC2016
 # Pruebas de aceptación de vohvelo.
 #   ./test.sh                                   # contra localhost (ssh sin contraseña)
 #   VOHVELO_TEST_HOST=user@host ./test.sh       # contra otro host
@@ -70,7 +72,7 @@ t4() {
   local i; for i in $(seq 1 20); do echo "$i" >"f$i.txt"; done
   vv -H "$HOST" -H "$HOST:2" -l log 'sleep 0.3; cp "$1" "$2"' f*.txt '{stem}.out' >out 2>&1
   check "exit 0" [ $? = 0 ]
-  check "20 salidas" [ "$(ls ./*.out | wc -l)" -eq 20 ]
+  check "20 salidas" [ "$(find . -maxdepth 1 -name '*.out' | wc -l)" -eq 20 ]
   check "cada entrada procesada exactamente una vez" \
     [ "$(awk -F'\t' '$3=="ok"{print $5}' log | sort | uniq -d | wc -l)" -eq 0 -a "$(grep -c $'\tok\t' log)" -eq 20 ]
 }
@@ -235,10 +237,10 @@ t17() {
 }
 
 t18() {
-  local map=${VOHVELO_TEST_MAP:-} L R N
+  local map=${VOHVELO_TEST_MAP:-} L N
   [[ -z $map && $HOST == *@localhost ]] && map=$WORK=$WORK
   [[ -n $map ]] || { echo "  (sin VOHVELO_TEST_MAP: se omite)"; return; }
-  L=${map%%=*} R=${map#*=} N=.vohvelo-test.$$
+  L=${map%%=*} N=.vohvelo-test.$$
   mkdir -p "$L/$N/a b" || { no "no se puede escribir en $L"; return; }
   echo "en el nas" >"$L/$N/a b/x ñ.txt"; echo otro >"$L/$N/a b/y.txt"; echo z >"$L/$N/a b/z.txt"
   vv -H "$HOST" -m "$map" 'cp "$1" "$2"' "$L/$N/a b/x ñ.txt" '{dir}/sub/{stem}.out' >out 2>&1

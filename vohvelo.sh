@@ -121,7 +121,7 @@ if [[ $ORDER == size ]] && ((${#Q[@]} > 1)); then
 fi
 
 ts() { printf '%(%H:%M:%S)T' -1; }
-progress() { local d=("$state"/done/*); echo "${#d[@]}/${#Q[@]}"; }
+progress() { local fin=("$state"/done/*); echo "${#fin[@]}/${#Q[@]}"; }
 dur() { local s=$1; ((s >= 60)) && printf '%dm%02ds' $((s / 60)) $((s % 60)) || printf '%ds' "$s"; }
 event() { printf '[%s] %-*s %-8s %s%s\n' "$(ts)" "$HW" "$1" "$2" "$3" "${4:+ ($4)}"; }
 logrow() { # host estado segundos entrada salida mensaje
@@ -158,6 +158,7 @@ q() { printf "'%s'" "${1//\'/\'\\\'\'}"; }            # cita para sh, en cualqui
 lp() { [[ $1 == /* ]] && printf %s "$1" || printf ./%s "$1"; }  # 'a:b' no es un host para scp
 sx() { local b=${1##*/}; [[ $b == ?*.* ]] && b=${b##*.} && printf .%s "${b//[^A-Za-z0-9]/}"; }
 rsh() { ssh "${SSHO[@]}" -o "ControlPath=$state/c$hi" -o ControlMaster=no "$H" "$@" </dev/null; }
+# shellcheck disable=SC2329 # se invoca a través de step/retry
 xcp() { scp -q "${SSHO[@]}" "${SCPO[@]}" -o "ControlPath=$state/c$hi" -o ControlMaster=no "$@" </dev/null; }
 hpart() { [[ $1 == */* ]] && printf %s "${1%/*}/.vohvelo.${1##*/}" || printf %s ".vohvelo.$1"; }
 mapto() { # ruta local -> ruta en el host hi según -m; falla si no hay mapeo
@@ -169,19 +170,19 @@ mapto() { # ruta local -> ruta en el host hi según -m; falla si no hay mapeo
   return 1
 }
 seen() { # en NFS, leer la carpeta invalida la caché de "no existe" de este cliente
-  local i c p d=.; [[ $1 == */* ]] && d=${1%/*}
+  local i c p parts d=.; [[ $1 == */* ]] && d=${1%/*}
   for ((i = 0; i < 10; i++)); do
-    p=""; IFS=/ read -ra c <<<"$d"; for c in "${c[@]}"; do p+=$c/; : "$p"*; done # de arriba hacia abajo
+    p=""; IFS=/ read -ra parts <<<"$d"; for c in "${parts[@]}"; do p+=$c/; : "$p"*; done # de arriba hacia abajo
     [[ -f $1 ]] && return 0; sleep 1
   done
   return 1
 }
 retry() { # reintenta con espera creciente: RETRY_DELAY, x2, x4...
-  local i d=$RETRY_DELAY
+  local i delay=$RETRY_DELAY
   for ((i = 1; ; i++)); do
     "$@" && return 0
     ((i >= RETRIES)) || [[ -e $state/stop ]] && return 1
-    sleep "$d"; d=$((d * 2))
+    sleep "$delay"; delay=$((delay * 2))
   done
 }
 step() { retry "$@" && return 0; retry rsh true >/dev/null && return 1 || return 2; } # 2 = host caído
@@ -242,10 +243,10 @@ job() { # corre la entrada n en el host hi
 }
 
 worker() { # un slot: toma entradas de la cola común hasta que no quede nada
-  local k=0 n d
+  local k=0 n fin
   while [[ ! -e $state/stop && ! -e $state/dead$hi ]]; do
     if ((k >= ${#Q[@]})); then
-      d=("$state"/done/*); ((${#d[@]} >= ${#Q[@]})) && return
+      fin=("$state"/done/*); ((${#fin[@]} >= ${#Q[@]})) && return
       sleep 2; k=0; continue  # quedan entradas en curso en otros hosts: pueden volver a la cola
     fi
     n=${Q[k]}
@@ -280,6 +281,7 @@ finish() { # $1 = código de salida
   exit "$1"
 }
 
+# shellcheck disable=SC2329 # se invoca desde trap
 on_signal() {
   trap '' INT TERM
   : >"$state/stop"
@@ -299,6 +301,7 @@ for hi in "${!HOSTS[@]}"; do
   spec=${HOSTS[hi]} slots=$PARALLEL
   [[ $spec =~ ^(.+):([0-9]+)$ ]] && spec=${BASH_REMATCH[1]} slots=${BASH_REMATCH[2]}
   H=$spec HN[hi]=$spec HMAP[$hi]=${HOST_MAP[$spec]:-}$'\n'$(printf '%s\n' "${MAP[@]}")
+  # shellcheck disable=SC2016 # el $d de mktemp se expande en el remoto, no aquí
   if retry ssh "${SSHO[@]}" -o "ControlPath=$state/c$hi" -o ControlMaster=yes -o ControlPersist=yes \
        -fN "$H" </dev/null >/dev/null &&
      HD=$(retry rsh 'd=$(mktemp -d /tmp/vohvelo.XXXXXX) && mkdir "$d/files" && echo "$d"') &&
