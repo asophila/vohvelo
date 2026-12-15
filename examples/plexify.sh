@@ -19,7 +19,8 @@ num() { case $1 in '' | *[!0-9]*) echo 0 ;; *) echo "$1" ;; esac; }
 vi=""
 for l in $(ffprobe -v error -select_streams v -show_entries stream=index:stream_disposition=attached_pic \
   -of compact=p=0:nk=1 "$in" | tr '|' ','); do
-  case $l in *,0) vi=${l%%,*}; break ;; esac
+  ap=${l#*,}; ap=${ap%%,*} # índice,attached_pic[,…]: el HDR agrega campos de side data
+  [ "$ap" = 0 ] && { vi=${l%%,*}; break; }
 done
 [ -n "$vi" ] || { log "no hay stream de video"; exit 1; }
 vcodec=$(sget "$vi" codec_name) pix=$(sget "$vi" pix_fmt) trc=$(sget "$vi" color_transfer)
