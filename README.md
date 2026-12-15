@@ -210,6 +210,13 @@ H.264 8 bits SDR con AAC estéreo por defecto.
   según lo que funcione de verdad en ese host.
 - Convierte HDR a SDR y baja 4K a 1080p.
 - Conserva el audio original como segunda pista cuando es multicanal.
+- Con NVENC también decodifica, escala y convierte el HDR en la GPU: 2–3 veces más rápido
+  que por CPU. Si la GPU no soporta ese archivo, reintenta por CPU solo.
+
+NVENC exige que ffmpeg y el driver de NVIDIA se entiendan: ffmpeg 9 pide el driver 610
+o más nuevo. Con un driver anterior, un ffmpeg 8 estático (p. ej. de
+[BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)) en el remoto sirve:
+`'PATH=$HOME/.local/opt/ffmpeg8/bin:$PATH sh plexify.sh "$1" "$2"'`.
 
 [`examples/plex-replace.sh`](examples/plex-replace.sh) corre en tu máquina como `--then`.
 Verifica el resultado, extrae los subtítulos de texto a `.srt` y reemplaza el original.
