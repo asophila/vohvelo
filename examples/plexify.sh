@@ -5,10 +5,13 @@
 # Solo usa sh, ffmpeg y ffprobe. Pensado para vohvelo:
 #   vohvelo.sh -f examples/plexify.sh -H user@host 'sh plexify.sh "$1" "$2"' peli.mkv '{stem}.mp4'
 # PLEXIFY_ENC=libx264|h264_nvenc|h264_qsv|h264_vaapi fuerza el codificador.
+# Con NVENC también decodifica y escala en la GPU (si falla, reintenta por CPU);
+# PLEXIFY_HWDEC=no lo desactiva.
 set -eu
 in=$1 out=$2
 [ -f "$in" ] || { echo "plexify: no existe $in" >&2; exit 1; }
-log() { echo "plexify: $*" >&2; }
+exec 3>&2 # los mensajes de plexify van por 3: el stderr de ffmpeg puede ir a otro lado
+log() { echo "plexify: $*" >&3; }
 
 # Un campo de un stream (por índice absoluto) o del formato.
 sget() { ffprobe -v error -select_streams "$1" -show_entries "stream=$2" -of default=nw=1:nk=1 "$in" | head -n 1; }
@@ -49,7 +52,7 @@ encin() { case $1 in h264_vaapi) echo "-vaapi_device /dev/dri/renderD128" ;; esa
 encfmt() { case $1 in h264_vaapi) echo format=nv12,hwupload ;; h264_qsv*) echo format=nv12 ;; *) echo format=yuv420p ;; esac; }
 encopts() {
   case $1 in
-    h264_nvenc) echo "-c:v:0 h264_nvenc -preset:v:0 p6 -rc:v:0 vbr -cq:v:0 21 -b:v:0 0 -spatial-aq:v:0 1
+    h264_nvenc) echo "-c:v:0 h264_nvenc -preset:v:0 p4 -rc:v:0 vbr -cq:v:0 21 -b:v:0 0 -spatial-aq:v:0 1
       -temporal-aq:v:0 1 -rc-lookahead:v:0 20 -bf:v:0 3 -b_ref_mode:v:0 middle" ;;
     h264_qsv) echo "-c:v:0 h264_qsv -preset:v:0 slower -global_quality:v:0 21 -look_ahead:v:0 1" ;;
     h264_qsv_nola) echo "-c:v:0 h264_qsv -preset:v:0 slower -global_quality:v:0 21" ;; # iGPU sin lookahead
@@ -69,13 +72,10 @@ pick() {
   echo libx264
 }
 
-set -- -nostdin -v error -stats -y
 if [ "$copy" = yes ]; then
   log "video: copia ($vcodec ${h}p, $((vbr / 1000)) kb/s)"
-  set -- "$@" -i "$in" -map "0:$vi" -c:v:0 copy
 else
   enc=$(pick)
-  log "video: recodifica $vcodec ${pix} ${h}p hdr=$hdr con $enc"
   vf="scale='min(1920,iw)':-2"
   if [ "$hdr" = yes ]; then
     if ffmpeg -hide_banner -filters 2>/dev/null | grep -q ' zscale '; then
@@ -86,30 +86,62 @@ else
       log "AVISO: sin zscale ni libplacebo; el HDR no se convierte a SDR"
     fi
   fi
+fi
+mode=cpu
+[ "$copy" = no ] && [ "${enc:-}" = h264_nvenc ] && [ "${PLEXIFY_HWDEC:-}" != no ] && mode=gpu
+[ "$copy" = no ] && log "video: recodifica $vcodec ${pix} ${h}p hdr=$hdr con $enc ($( [ $mode = gpu ] && echo "decodifica en GPU" || echo "decodifica en CPU"))"
+
+alog() { [ "${retry:-}" ] || log "$@"; }
+encode() { # $1 = gpu | cpu: arma los argumentos y corre ffmpeg
+set -- "$1" -nostdin -v error -stats -y
+if [ "$copy" = yes ]; then
+  set -- "$@" -i "$in" -map "0:$vi" -c:v:0 copy
+elif [ "$1" = gpu ] && [ "$hdr" = yes ]; then # Vulkan: decodifica y hace el tonemap (libplacebo)
+  set -- "$@" -init_hw_device vulkan=vk -hwaccel vulkan -hwaccel_device vk -hwaccel_output_format vulkan \
+    -i "$in" -map "0:$vi" -filter:v:0 "libplacebo=w='min(1920,iw)':h=-2:tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p,hwdownload,format=yuv420p"
+  # shellcheck disable=SC2046
+  set -- "$@" $(encopts "$enc") -color_primaries:v:0 bt709 -color_trc:v:0 bt709 -colorspace:v:0 bt709
+elif [ "$1" = gpu ]; then # CUDA: decodifica y escala sin salir de la GPU
+  set -- "$@" -hwaccel cuda -hwaccel_output_format cuda -i "$in" -map "0:$vi" \
+    -filter:v:0 "scale_cuda=w='min(1920,iw)':h=-2:format=nv12"
+  # shellcheck disable=SC2046
+  set -- "$@" $(encopts "$enc") -color_primaries:v:0 bt709 -color_trc:v:0 bt709 -colorspace:v:0 bt709
+else
   # shellcheck disable=SC2046
   set -- "$@" $(encin "$enc") -i "$in" -map "0:$vi" -filter:v:0 "$vf,$(encfmt "$enc")" $(encopts "$enc") \
     -color_primaries:v:0 bt709 -color_trc:v:0 bt709 -colorspace:v:0 bt709
 fi
-
-# --- Audio: pista 1 = AAC 2.0 por defecto; pista 2 = original si es multicanal o no AAC
+shift # quita el modo
+# Audio: pista 1 = AAC 2.0 por defecto; pista 2 = original si es multicanal o no AAC
 acodec=$(ffprobe -v error -select_streams a:0 -show_entries stream=codec_name -of default=nw=1:nk=1 "$in" | head -n 1)
 ach=$(num "$(ffprobe -v error -select_streams a:0 -show_entries stream=channels -of default=nw=1:nk=1 "$in" | head -n 1)")
 if [ -z "$acodec" ]; then
-  log "audio: no hay"
+  alog "audio: no hay"
 elif [ "$acodec" = aac ] && [ "$ach" = 2 ]; then
-  log "audio: copia AAC estéreo"
+  alog "audio: copia AAC estéreo"
   set -- "$@" -map 0:a:0 -c:a:0 copy -disposition:a:0 default
 else
-  log "audio: AAC 2.0 a partir de $acodec ${ach}ch"
+  alog "audio: AAC 2.0 a partir de $acodec ${ach}ch"
   set -- "$@" -map 0:a:0 -c:a:0 aac -b:a:0 192k -ac:a:0 2 -disposition:a:0 default
   if [ "$ach" -gt 2 ] || [ "$acodec" != aac ]; then
     case $acodec in # solo códecs que MP4 acepta
       ac3 | eac3 | mp3 | aac | alac | flac | opus | dts | truehd)
         set -- "$@" -map 0:a:0 -c:a:1 copy -disposition:a:1 0 -strict -2 ;;
-      *) log "audio: no se conserva la pista original ($acodec no cabe en MP4)" ;;
+      *) alog "audio: no se conserva la pista original ($acodec no cabe en MP4)" ;;
     esac
   fi
 fi
 
 set -- "$@" -map_chapters 0 -map_metadata 0 -movflags +faststart -max_muxing_queue_size 4096 -f mp4 "$out"
 ffmpeg "$@"
+}
+
+retry=""
+if [ $mode = cpu ]; then encode cpu
+else
+  gerr=$(mktemp "${TMPDIR:-/tmp}/plexify.XXXXXX")
+  if ! encode gpu 2>"$gerr"; then
+    log "la GPU no pudo con este archivo ($(grep -v '^frame=' "$gerr" | grep -m1 -E 'lacking|Impossible|rror' | cut -c1-100)); reintento decodificando en CPU"
+    rm -f "$gerr"; retry=1; encode cpu
+  else rm -f "$gerr"; fi
+fi
