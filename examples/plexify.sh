@@ -101,9 +101,10 @@ elif [ "$1" = gpu ] && [ "$hdr" = yes ]; then # Vulkan: decodifica y hace el ton
     -i "$in" -map "0:$vi" -filter:v:0 "libplacebo=w='min(1920,iw)':h=-2:tonemapping=hable:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=yuv420p,hwdownload,format=yuv420p"
   # shellcheck disable=SC2046
   set -- "$@" $(encopts "$enc") -color_primaries:v:0 bt709 -color_trc:v:0 bt709 -colorspace:v:0 bt709
-elif [ "$1" = gpu ]; then # CUDA: decodifica y escala sin salir de la GPU
+elif [ "$1" = gpu ]; then # CUDA: decodifica y escala sin salir de la GPU. setparams marca bt709
+  # sin convertir: si el original no lo dice, ffmpeg querría convertir con un filtro de CPU y falla
   set -- "$@" -hwaccel cuda -hwaccel_output_format cuda -i "$in" -map "0:$vi" \
-    -filter:v:0 "scale_cuda=w='min(1920,iw)':h=-2:format=nv12"
+    -filter:v:0 "scale_cuda=w='min(1920,iw)':h=-2:format=nv12,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
   # shellcheck disable=SC2046
   set -- "$@" $(encopts "$enc") -color_primaries:v:0 bt709 -color_trc:v:0 bt709 -colorspace:v:0 bt709
 else
