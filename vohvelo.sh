@@ -160,7 +160,10 @@ sx() { local b=${1##*/}; [[ $b == ?*.* ]] && b=${b##*.} && printf .%s "${b//[^A-
 rsh() { ssh "${SSHO[@]}" -o "ControlPath=$state/c$hi" -o ControlMaster=no "$H" "$@" </dev/null; }
 # shellcheck disable=SC2329 # se invoca a través de step/retry
 xcp() { scp -q "${SSHO[@]}" "${SCPO[@]}" -o "ControlPath=$state/c$hi" -o ControlMaster=no "$@" </dev/null; }
-hpart() { [[ $1 == */* ]] && printf %s "${1%/*}/.vohvelo.${1##*/}" || printf %s ".vohvelo.$1"; }
+hpart() { # $1 ruta, $2 n: nombre oculto único por corrida, que este cliente nunca consultó
+  local b=.vohvelo.${state##*.}.$2.${1##*/}
+  [[ $1 == */* ]] && printf %s "${1%/*}/$b" || printf %s "$b"
+}
 mapto() { # ruta local -> ruta en el host hi según -m; falla si no hay mapeo
   local p=$1 m l r; [[ $p == /* ]] || p=$PWD/$p
   while IFS= read -r m; do
@@ -171,7 +174,7 @@ mapto() { # ruta local -> ruta en el host hi según -m; falla si no hay mapeo
 }
 seen() { # en NFS, leer la carpeta invalida la caché de "no existe" de este cliente
   local i c p parts d=.; [[ $1 == */* ]] && d=${1%/*}
-  for ((i = 0; i < 10; i++)); do
+  for ((i = 0; i < 30; i++)); do
     p=""; IFS=/ read -ra parts <<<"$d"; for c in "${parts[@]}"; do p+=$c/; : "$p"*; done # de arriba hacia abajo
     [[ -f $1 ]] && return 0; sleep 1
   done
@@ -198,7 +201,7 @@ job() { # corre la entrada n en el host hi
   dout=$(mapto "$out") && prep+="; mkdir -p $(q "${dout%/*}") 2>/dev/null && [ -w $(q "${dout%/*}") ] && echo OUT"
   ((rc)) || via=$(step rsh "$prep; true") || { rc=$? msg="no se pudo preparar el directorio remoto"; }
   [[ $via == *IN* ]] && rin=$din || din=""
-  [[ $via == *OUT* ]] && rout=$(hpart "$dout") || dout=""
+  [[ $via == *OUT* ]] && rout=$(hpart "$dout" "$n") || dout=""
   event "$H" inicio "$in" "${din:+lee del NAS}${din:+${dout:+, }}${dout:+escribe en el NAS}"
   ((rc)) || [[ -n $din ]] || step xcp "$(lp "$in")" "$H:$rin" || { rc=$? msg="falló la copia de la entrada"; }
   if ((rc == 0)); then
@@ -212,9 +215,12 @@ job() { # corre la entrada n en el host hi
       msg="el comando falló (código $s)"
     fi
   fi
-  if [[ -n $dout ]]; then # renombrar en el NAS y comprobar que aquí se ve donde corresponde
-    ((rc)) || step rsh "mv -f $(q "$rout") $(q "$dout")" || { rc=$? msg="no se pudo renombrar la salida en el NAS"; }
-    ((rc)) || seen "$out" || { rc=1 msg="la salida quedó en $H:$dout, pero aquí no aparece $out (¿-m correcto?)"; }
+  if [[ -n $dout ]]; then
+    # El nombre final lo pone este cliente: si lo renombrara el host, la caché NFS de aquí
+    # podría seguir diciendo "no existe" (el plan ya preguntó por ese nombre) por minutos.
+    ((rc)) || seen "$(hpart "$out" "$n")" ||
+      { rc=1 msg="$H escribió $rout, pero aquí no aparece en 30s (¿-m correcto?)"; }
+    ((rc)) || mv -f -- "$(hpart "$out" "$n")" "$out" || { rc=1 msg="no se pudo renombrar la salida en el NAS"; }
   else
     ((rc)) || [[ $out != */* ]] || mkdir -p -- "${out%/*}" || { rc=1 msg="no se pudo crear la carpeta de salida"; }
     ((rc)) || step xcp "$H:$rout" "$(lp "$out").part" || { rc=$? msg="falló la copia de la salida"; }
@@ -288,7 +294,7 @@ on_signal() {
   echo "vohvelo: interrumpido, limpiando..." >&2
   for p in "${PIDS[@]}"; do kill -TERM -- "-$p" 2>/dev/null; done
   wait
-  for n in "$state"/claim/*; do rm -f -- "${OUT[${n##*/}]}.part" "$(hpart "${OUT[${n##*/}]}")"; done
+  for n in "$state"/claim/*; do n=${n##*/}; rm -f -- "${OUT[n]}.part" "$(hpart "${OUT[n]}" "$n")"; done
   finish 130
 }
 
@@ -316,5 +322,6 @@ for hi in "${!HOSTS[@]}"; do
   fi
 done
 ((${#PIDS[@]})) || { echo "vohvelo: ningún host disponible" >&2; finish 1; }
+set +m # los grupos ya están creados; sin esto bash avisa "Terminated" al interrumpir
 wait
 finish 0
